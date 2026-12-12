@@ -343,22 +343,22 @@ export default function DocPage() {
                 {/* ctx distill */}
                 <div className="rounded-xl border border-border bg-card p-4 space-y-2">
                   <div className="flex items-center justify-between">
-                    <code className="text-sm font-bold text-primary">ctx distill &lt;prompt&gt; [-p &lt;path&gt;] [-b &lt;budget&gt;]</code>
-                    <Badge variant="cyan">EGRD Engine</Badge>
+                    <code className="text-sm font-bold text-primary">ctx distill &lt;prompt&gt; [-p &lt;path&gt;] [-b &lt;250..128000&gt;]</code>
+                    <Badge variant="cyan">Rust Core + EGRD</Badge>
                   </div>
                   <p className="text-muted-foreground leading-relaxed">
-                    Performs Entropy-Guided Reference Distillation on your prompt. Calculates $H(P)$ to either ask clarifying questions or output a surgical Senior Engineer Context Plan.
+                    Runs the native Rust BM25F + AST Graph engine with Scale-Invariant Top-K Entropy. Supports expandable context budgets from 250 tokens (lean Senior Blueprint) up to 128,000+ tokens (AST previews &amp; full-source packing), plus optional local tiny-LLM synthesis with deterministic AST hallucination verification.
                   </p>
                 </div>
 
-                {/* ctx serve --public */}
+                {/* ctx serve --public --no-auth */}
                 <div className="rounded-xl border border-border bg-card p-4 space-y-2">
                   <div className="flex items-center justify-between">
-                    <code className="text-sm font-bold text-primary">ctx serve [--public]</code>
-                    <Badge variant="outline">Remote MCP</Badge>
+                    <code className="text-sm font-bold text-primary">ctx serve [--public] [--no-auth]</code>
+                    <Badge variant="outline">Remote / Open MCP</Badge>
                   </div>
                   <p className="text-muted-foreground leading-relaxed">
-                    Boots the Model Context Protocol server. With <code className="text-foreground">--public</code>, provisions an encrypted tunnel (via native SSH or ngrok) with token-based API key authentication for remote cloud models.
+                    Boots the Model Context Protocol server. Add <code className="text-foreground">--public</code> to expose a shareable tunnel URL (localhost.run, serveo, ngrok, or Cloudflare). Add <code className="text-foreground">--no-auth</code> to disable <code className="text-foreground">X-API-Key</code> headers when connecting open/public MCP clients directly to the URL.
                   </p>
                 </div>
 
@@ -388,22 +388,22 @@ export default function DocPage() {
               <div className="space-y-3 font-mono text-xs">
                 <div className="p-4 rounded-xl border border-border bg-card space-y-2">
                   <span className="text-primary font-semibold block text-sm">
-                    1. Shannon Entropy Formulation
+                    1. Scale-Invariant Top-K Normalized Entropy
                   </span>
                   <div className="p-3 bg-muted/40 rounded-lg border border-border text-foreground font-mono">
-                    H(P) = -∑ pᵢ · log₂(pᵢ)
+                    H_norm = (-∑ pᵢ · log₂(pᵢ)) / log₂(K) ∈ [0, 1]
                   </div>
                   <p className="text-muted-foreground leading-relaxed text-[11px]">
-                    The probability distribution P represents semantic similarity scores between your prompt and all codebase signatures (symbols, imports, exports, roles).
+                    Scores are computed via field-isolated BM25F (path, symbols, body) + AST dependency propagation, then calibrated over the Top-K candidates so entropy remains invariant from 5 files to 50,000+ files.
                   </p>
                 </div>
 
                 <div className="p-4 rounded-xl border border-border bg-card space-y-2">
                   <span className="text-secondary font-semibold block text-sm">
-                    2. The Clarification Gate (H ≥ 1.50 bits)
+                    2. Dual Clarification Gate &amp; Anti-Hallucination Verifier
                   </span>
                   <p className="text-muted-foreground leading-relaxed text-[11px]">
-                    When a prompt is ambiguous (e.g., "add auth"), the probability distribution is spread out across many files. Instead of guessing, the engine pauses and asks targeted questions using actual file paths from your repo.
+                    When H_norm ≥ 0.86 with a flat margin (p₁/p₂ &lt; 1.30) or an underspecified short prompt, the engine pauses to ask concrete questions grounded in actual repo paths. If a local tiny LLM is active, every emitted file path and symbol is checked against the AST index—any hallucinated reference is stripped automatically.
                   </p>
                 </div>
 

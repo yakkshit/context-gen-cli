@@ -17,15 +17,21 @@ import { generateAgentJson, generateAgentMd } from "../generator.js";
  * @param {string} rootDir - Project root path.
  * @param {object} config - Server connection details.
  */
-async function generateMcpDoc(rootDir, { localMcpUrl, publicUrl, apiKey }) {
+async function generateMcpDoc(rootDir, { localMcpUrl, publicUrl, apiKey, noAuth = false }) {
   const activeMcpUrl = publicUrl ? `${publicUrl}/mcp` : localMcpUrl;
+  const headersSnippet = noAuth
+    ? ""
+    : `,
+      "headers": {
+        "X-API-Key": "${apiKey}"
+      }`;
 
   const mcpContent = `# MCP Server Configuration
 
 ## Connection Details
 - **MCP Endpoint URL**: \`${activeMcpUrl}\`
 - **Local URL**: \`${localMcpUrl}\`
-${publicUrl ? `- **Public Tunnel URL**: \`${publicUrl}/mcp\`\n` : ""}- **API Key**: \`${apiKey}\`
+${publicUrl ? `- **Public Tunnel URL**: \`${publicUrl}/mcp\`\n` : ""}- **Auth Mode**: ${noAuth ? "🔓 OPEN / NO-AUTH (Public access — no key required)" : `🔐 API Key (\`${apiKey}\`)`}
 - **Web Hub & Docs Dashboard**: [http://localhost:3456/](http://localhost:3456/)
 
 ---
@@ -38,10 +44,7 @@ Add to your \`claude_desktop_config.json\`:
 {
   "mcpServers": {
     "context-gen": {
-      "url": "${activeMcpUrl}",
-      "headers": {
-        "X-API-Key": "${apiKey}"
-      }
+      "url": "${activeMcpUrl}"${headersSnippet}
     }
   }
 }
@@ -187,8 +190,12 @@ export async function startMcpServer(options = {}) {
 
   app.use(express.json({ limit: "10mb" }));
 
-  // 1. Get or generate API Key
-  const { key: apiKey, isNew } = await getOrCreateApiKey(projectDir, options.key);
+  const noAuth = Boolean(options.noAuth);
+
+  // 1. Get or generate API Key (unless --no-auth is requested)
+  const { key: apiKey, isNew } = noAuth
+    ? { key: "NO_AUTH_PUBLIC", isNew: false }
+    : await getOrCreateApiKey(projectDir, options.key);
 
   // 2. Initialize MCP Server
   const mcpServer = new McpServer({
@@ -199,7 +206,7 @@ export async function startMcpServer(options = {}) {
   registerMcpTools(mcpServer, projectDir);
 
   const activeTransports = new Map();
-  const auth = createAuthMiddleware(apiKey);
+  const auth = noAuth ? (_req, _res, next) => next() : createAuthMiddleware(apiKey);
 
   // 3. Helper to start server with automatic port retry if busy
   const listenWithRetry = (initialPort, maxAttempts = 10) => {
@@ -257,7 +264,8 @@ export async function startMcpServer(options = {}) {
     localSseUrl,
     localMcpUrl,
     publicUrl,
-    apiKey
+    apiKey,
+    noAuth
   });
 
   // 3. Web Dashboard Route
@@ -588,9 +596,13 @@ export async function startMcpServer(options = {}) {
     console.log(`🌐 Public URL:        ${publicUrl}`);
     console.log(`📋 Public SSE URL:    ${publicUrl}/sse`);
   }
-  console.log(`🔐 API Key:           ${apiKey}`);
-  if (isNew) {
-    console.log("⚠️  Saved key to .env (keep this private!)");
+  if (noAuth) {
+    console.log("🔓 Auth Mode:         OPEN / NO-AUTH (Public access enabled — no X-API-Key required)");
+  } else {
+    console.log(`🔐 API Key:           ${apiKey}`);
+    if (isNew) {
+      console.log("⚠️  Saved key to .env (keep this private!)");
+    }
   }
   console.log(`📄 Config doc:        context/mcp.md generated in project`);
   console.log("=======================================================\n");

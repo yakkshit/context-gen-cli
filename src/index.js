@@ -280,6 +280,7 @@ export async function startDefaultAllInOne(targetPath = ".", options = {}) {
   await fs.mkdir(outDirPath, { recursive: true });
 
   const isPublic = Boolean(options.public);
+  const noAuth = options.auth === false || Boolean(options.noAuth);
   const tunnelService = options.tunnel || (isPublic ? "localhost.run" : "local only");
 
   console.log(chalk.bold.cyan("\n⚡ context-gen-cli — Default All-In-One Mode (-d)\n"));
@@ -325,6 +326,7 @@ export async function startDefaultAllInOne(targetPath = ".", options = {}) {
   const { apiKey, server, boundPort, publicUrl } = await startMcpServer({
     port: 3456,
     isPublic,
+    noAuth,
     tunnelService,
     projectPath: rootDir
   });
@@ -367,7 +369,7 @@ export async function startDefaultAllInOne(targetPath = ".", options = {}) {
 📍 Project:    ${rootDir}
 🔌 Local URL:   http://localhost:${activePort}/mcp
 ${publicUrl ? `🌐 Public URL:  ${activeUrl}\n` : ""}🌐 Dashboard:   http://localhost:${activePort}/
-🔐 API Key:     ${apiKey}
+${noAuth ? "🔓 Auth Mode:   OPEN / NO-AUTH (Public access — no key required)" : `🔐 API Key:     ${apiKey}`}
 👀 Watch Mode:  Running in background (auto-syncing changes)
 
 📋 Quick Connect (Cursor / Claude Desktop / Antigravity / VS Code):
@@ -375,10 +377,7 @@ ${publicUrl ? `🌐 Public URL:  ${activeUrl}\n` : ""}🌐 Dashboard:   http://l
 {
   "mcpServers": {
     "context-gen": {
-      "url": "${activeUrl}",
-      "headers": {
-        "X-API-Key": "${apiKey}"
-      }
+      "url": "${activeUrl}"${noAuth ? "" : `,\n      "headers": {\n        "X-API-Key": "${apiKey}"\n      }`}
     }
   }
 }
@@ -409,6 +408,7 @@ program
   .argument("[path]", "Directory path of the project to scan", ".")
   .option("-d, --default", "Run in zero-config default mode: generate context, boot MCP server, and keep watch running", false)
   .option("--public", "Expose MCP server via public tunnel (used with -d or serve)", false)
+  .option("--no-auth", "Disable X-API-Key authentication for open public MCP access", false)
   .option("--tunnel <service>", "Tunnel provider to use ('localhost.run', 'serveo.net', 'ngrok', 'cloudflare')", "localhost.run")
   .option("-f, --format <type>", "Output format (md, json, yaml, or all)", "all")
   .option("-o, --output <path>", "Custom output folder or file path")
@@ -735,6 +735,7 @@ program
   .description("Start the context-gen-cli Model Context Protocol (MCP) server")
   .option("--port <number>", "Port to bind MCP server to", "3456")
   .option("--public", "Expose server publicly via secure tunnel", false)
+  .option("--no-auth", "Disable X-API-Key authentication for open public MCP access", false)
   .option("-p, --project <path>", "Directory path of the project to analyze", ".")
   .option("--key <string>", "Custom API key to use instead of auto-generating")
   .action(async (options) => {
@@ -756,6 +757,7 @@ program
     await startMcpServer({
       port: options.port,
       isPublic: options.public,
+      noAuth: options.auth === false || Boolean(options.noAuth),
       tunnelService,
       projectPath: options.project,
       key: options.key

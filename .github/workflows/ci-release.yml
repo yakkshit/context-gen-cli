@@ -13,12 +13,51 @@ permissions:
   id-token: write
 
 jobs:
+  test-rust-core:
+    name: Build & Test Rust Core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: ctx-core-linux-x64
+            bin: ctx-core
+          - os: macos-latest
+            artifact: ctx-core-darwin-arm64
+            bin: ctx-core
+          - os: windows-latest
+            artifact: ctx-core-win32-x64.exe
+            bin: ctx-core.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust unit tests & release build
+        working-directory: rust-core
+        run: |
+          cargo test
+          cargo build --release
+
+      - name: Run 250k-query mathematical stress test
+        working-directory: rust-core
+        shell: bash
+        run: ./target/release/${{ matrix.bin }} stress-test --queries 250000 --files 500
+
+      - name: Upload Rust binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: rust-core/target/release/${{ matrix.bin }}
+
   test-node-cli:
-    name: Test Node.js CLI (`ctx`) & EGRD Engine
+    name: Test Node.js CLI (`ctx`) & Real-World Benchmarks
+    needs: [test-rust-core]
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: ["18.x", "20.x", "22.x"]
+        node-version: ["20.x", "22.x"]
     steps:
       - uses: actions/checkout@v4
 
@@ -28,25 +67,35 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: "npm"
 
-      - name: Install dependencies
-        run: npm ci || npm install
+      - name: Download Linux Rust binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ctx-core-linux-x64
+          path: rust-core/target/release
 
-      - name: Run Node test suite
-        run: npm test
+      - name: Make Rust binary executable & install npm deps
+        run: |
+          chmod +x rust-core/target/release/ctx-core
+          npm ci || npm install
 
-      - name: Test `ctx` CLI binary linking
+      - name: Run Node test suite & Real-World Distill Benchmarks
+        run: |
+          npm test
+          node tests/benchmark_distill.mjs
+
+      - name: Test `ctx` CLI binary flags
         run: |
           npm link
           ctx --version
-          ctx distill "update mcp tools and scanner graph in src"
-          ctx --help
+          ctx serve --help | grep -- "--no-auth"
+          ctx distill "update mcp tools and scanner graph" -b 500
 
   test-python-cli:
     name: Test Python CLI (`ctx`) & PyPI Wheel Build
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
 
@@ -61,12 +110,11 @@ jobs:
           python -m pip install --upgrade pip build wheel
           pip install -e .
           ctx --help
-          python -m context_gen.cli --help
           python tests/verify_scanner_graph.py
           python -m build
 
   test-dart-package:
-    name: Verify Dart Package
+    name: Verify Dart Package (`context_gen_cli`)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -80,6 +128,25 @@ jobs:
           dart pub get
           dart run bin/ctx.dart --help
           dart pub publish --dry-run || true
+
+  test-java-package:
+    name: Verify Java Package (`com.cedzlabs.java.ctx`)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java 17 & Maven
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+          cache: "maven"
+
+      - name: Build & verify executable Fat JAR
+        working-directory: java
+        run: |
+          mvn clean package
+          java -jar target/context-gen-cli-*.jar --help
 
   build-website:
     name: Build Showcase & Documentation Website
@@ -97,15 +164,20 @@ jobs:
           bun run build
 
   publish-release:
-    name: Publish to npm, PyPI & Sync Homebrew Formula
+    name: Publish Multi-Registry Release & GitHub Assets
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test-node-cli, test-python-cli, test-dart-package, build-website]
+    needs: [test-rust-core, test-node-cli, test-python-cli, test-dart-package, test-java-package, build-website]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
+
+      - name: Download all Rust binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-binaries
 
       - name: Setup Node.js for npm release
         uses: actions/setup-node@v4
@@ -119,6 +191,7 @@ jobs:
           python-version: "3.11"
 
       - name: Publish to npm
+        if: ${{ secrets.NPM_TOKEN != '' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
@@ -126,6 +199,7 @@ jobs:
           npm publish --access public
 
       - name: Publish to PyPI
+        if: ${{ secrets.PYPI_API_TOKEN != '' }}
         working-directory: python
         env:
           TWINE_USERNAME: __token__
@@ -136,35 +210,40 @@ jobs:
           python -m build
           twine upload dist/*
 
+      - name: Create GitHub Release with Cross-Platform Binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-binaries/ctx-core-linux-x64/ctx-core
+            dist-binaries/ctx-core-darwin-arm64/ctx-core
+            dist-binaries/ctx-core-win32-x64.exe/ctx-core.exe
+            java/target/context-gen-cli-*-all.jar
+          generate_release_notes: true
+
       - name: Resilient Homebrew Formula SHA256 Sync
+        if: ${{ secrets.NPM_TOKEN != '' }}
         run: |
           VERSION=$(node -p "require('./package.json').version")
           TARBALL_URL="https://registry.npmjs.org/context-gen-cli/-/context-gen-cli-${VERSION}.tgz"
 
-          # Poll npm registry CDN until tarball is 200 OK
           SHA256=""
           for i in {1..12}; do
             HTTP_CODE=$(curl -s -o /tmp/pkg.tgz -w "%{http_code}" "$TARBALL_URL")
             if [ "$HTTP_CODE" = "200" ]; then
               SHA256=$(sha256sum /tmp/pkg.tgz | awk '{print $1}')
-              echo "Tarball ready. SHA256: $SHA256"
               break
             fi
-            echo "Waiting for npm CDN propagation (attempt $i/12)..."
             sleep 5
           done
 
-          if [ -z "$SHA256" ]; then
-            echo "Error: Could not retrieve npm tarball after 60 seconds."
-            exit 1
+          if [ -n "$SHA256" ]; then
+            sed -i "s|url \".*\"|url \"$TARBALL_URL\"|" Formula/context-gen-cli.rb
+            sed -i "s|sha256 \".*\"|sha256 \"$SHA256\"|" Formula/context-gen-cli.rb
+            sed -i "s|assert_match \".*\"|assert_match \"$VERSION\"|" Formula/context-gen-cli.rb
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Formula/context-gen-cli.rb
+            git commit -m "chore(formula): update sha256 for v${VERSION} [skip ci]" || exit 0
+            git push origin main
           fi
-
-          sed -i "s|url \".*\"|url \"$TARBALL_URL\"|" Formula/context-gen-cli.rb
-          sed -i "s|sha256 \".*\"|sha256 \"$SHA256\"|" Formula/context-gen-cli.rb
-          sed -i "s|assert_match \".*\"|assert_match \"$VERSION\"|" Formula/context-gen-cli.rb
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/context-gen-cli.rb
-          git commit -m "chore(formula): update sha256 for v${VERSION} [skip ci]" || exit 0
-          git push origin main

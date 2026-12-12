@@ -19,6 +19,7 @@ const SUPPORTED_EXT = {
   ".rs": "rust",
   ".go": "go",
   ".dart": "dart",
+  ".java": "java",
   ".cs": "csharp",
 };
 

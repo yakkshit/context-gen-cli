@@ -1,14 +1,35 @@
 import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { scanRepository } from "./fingerprint.js";
 import { scanProject } from "./scanner.js";
 import { extractMetadata } from "./extractor.js";
 import { buildDependencyGraph } from "./graph.js";
 
+const execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 /**
- * Hardware-aware resource governor:
- * - CPU-only (zero GPU/CUDA downloads)
- * - Uses 1 core for small projects or low-spec machines, strictly capped at 2 cores max.
+ * Locates the compiled Rust `ctx-core` engine binary if available.
+ */
+function findRustCoreBinary() {
+  const exe = process.platform === "win32" ? "ctx-core.exe" : "ctx-core";
+  const candidates = [
+    path.resolve(__dirname, "..", "rust-core", "target", "release", exe),
+    path.resolve(__dirname, "..", "bin", exe),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+/**
+ * Hardware-aware resource governor: CPU-only, capped at 1-2 cores max.
  */
 function getHardwareBudget(fileCount) {
   const totalCores = os.cpus()?.length || 2;
@@ -19,93 +40,93 @@ function getHardwareBudget(fileCount) {
     totalCores,
     freeMemGB: Number(freeMemGB.toFixed(1)),
     allocatedThreads: optimalThreads,
-    useNeuralClassifier: totalCores >= 4 && freeMemGB >= 2.0,
   };
 }
 
-let embedderPromise = null;
-async function getLocalTransformer(hwBudget) {
-  if (!hwBudget.useNeuralClassifier) return null;
-  if (!embedderPromise) {
-    embedderPromise = (async () => {
-      try {
-        const transformers = await import("@huggingface/transformers");
-        // Enforce strict CPU-only execution and 1-2 core ceiling
-        if (transformers.env?.backends?.onnx?.wasm) {
-          transformers.env.backends.onnx.wasm.numThreads = hwBudget.allocatedThreads;
-        }
-        process.env.OMP_NUM_THREADS = String(hwBudget.allocatedThreads);
-        process.env.ORT_NUM_THREADS = String(hwBudget.allocatedThreads);
-
-        return await transformers.pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2", {
-          dtype: "q8",
-          device: "cpu",
-        });
-      } catch {
-        return null;
-      }
-    })();
-  }
-  return embedderPromise;
+function tokenizeIdentifiers(input) {
+  return String(input || "")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 2);
 }
 
-function cosineSimilarity(vecA, vecB) {
-  let dot = 0, normA = 0, normB = 0;
-  for (let i = 0; i < vecA.length; i++) {
-    dot += vecA[i] * vecB[i];
-    normA += vecA[i] * vecA[i];
-    normB += vecB[i] * vecB[i];
+function computeTopKEntropy(scores, k = 8) {
+  const n = scores.length;
+  if (n === 0) return { initialH: 1.0, finalH: 1.0, margin: 1.0, isAmbiguous: true, ranked: [] };
+
+  const indexed = scores.map((s, idx) => ({ idx, s })).sort((a, b) => b.s - a.s);
+  const kEff = Math.min(k, n);
+  const topK = indexed.slice(0, kEff);
+  const topScore = topK[0].s;
+
+  if (topScore <= 1e-9) {
+    return {
+      initialH: 1.0,
+      finalH: 1.0,
+      margin: 1.0,
+      isAmbiguous: true,
+      ranked: topK.map((item) => ({ ...item, prob: 1 / kEff })),
+    };
   }
-  return dot / (Math.sqrt(normA) * Math.sqrt(normB) + 1e-8);
+  if (kEff === 1) {
+    return {
+      initialH: 0.0,
+      finalH: 0.0,
+      margin: 99.0,
+      isAmbiguous: false,
+      ranked: [{ ...topK[0], prob: 1.0 }],
+    };
+  }
+
+  const temp = Math.max(0.15, topScore * 0.25);
+  const exps = topK.map((item) => Math.exp((item.s - topScore) / temp));
+  const sum = exps.reduce((a, b) => a + b, 0) || 1e-12;
+  const probs = exps.map((e) => e / sum);
+
+  let rawH = 0;
+  for (const p of probs) {
+    if (p > 1e-9) rawH -= p * Math.log2(p);
+  }
+  const hNorm = Math.min(1, Math.max(0, rawH / Math.log2(kEff)));
+  const margin = probs.length > 1 && probs[1] > 1e-9 ? probs[0] / probs[1] : 99.0;
+  const isAmbiguous = hNorm >= 0.86 && margin < 1.3;
+
+  return {
+    initialH: hNorm,
+    finalH: Math.max(0, hNorm * (1 - probs[0])),
+    margin,
+    isAmbiguous,
+    ranked: topK.map((item, i) => ({ ...item, prob: probs[i] })),
+  };
 }
 
 const ENGINEERING_INTENTS = {
   new_feature: {
     label: "Feature Implementation",
-    desc: "build create add new feature page component endpoint module",
     advice: "Mirror existing patterns in the codebase; keep new logic modular and add unit/integration coverage.",
   },
   bug_fix: {
     label: "Root-Cause Debugging & Fix",
-    desc: "fix bug error crash broken failing issue debug trace",
     advice: "Reproduce the failure path first, check upstream callers in the dependency graph, and avoid band-aid patches.",
   },
   refactor_perf: {
     label: "Refactoring & Optimization",
-    desc: "refactor clean optimize speed memory architecture restructure",
     advice: "Preserve existing public function signatures and exports so downstream dependents do not break.",
   },
   security_config: {
     label: "Security, Auth & Configuration",
-    desc: "auth security token env permission config key middleware",
     advice: "Never hardcode secrets; validate inputs at the boundary and check existing auth guards first.",
   },
 };
 
-function computeShannonEntropy(probs) {
-  let h = 0;
-  for (const p of probs) {
-    if (p > 1e-6) h -= p * Math.log2(p);
-  }
-  return h;
-}
-
-function softmax(scores, temperature = 0.35) {
-  const max = Math.max(...scores);
-  const exps = scores.map((s) => Math.exp((s - max) / temperature));
-  const sum = exps.reduce((a, b) => a + b, 0);
-  return exps.map((e) => e / sum);
-}
-
-function writeTrace(prompt, hw, mode, intent, initialH, steps, finalOutput) {
+function writeTrace(prompt, hw, mode, intent, initialH, finalOutput) {
   const lines = [
     `=== EGRD SENIOR ENGINEER TRACE [${new Date().toISOString()}] ===`,
     `HARDWARE: CPU-only | ${hw.allocatedThreads}/${hw.totalCores} cores allocated | ${hw.freeMemGB} GB free RAM`,
     `ENGINE: ${mode} | INTENT: ${intent}`,
     `PROMPT: "${prompt}"`,
-    `INITIAL ENTROPY (H0): ${initialH.toFixed(3)} bits`,
-    `--------------------------------------------------`,
-    ...steps,
+    `NORMALIZED ENTROPY (H_norm): ${initialH.toFixed(3)}`,
     `--------------------------------------------------`,
     finalOutput,
     `==================================================\n`,
@@ -115,140 +136,114 @@ function writeTrace(prompt, hw, mode, intent, initialH, steps, finalOutput) {
   } catch {}
 }
 
+/**
+ * Distills a prompt into an entropy-minimal Senior Engineer Context Plan (or Clarification Gate).
+ * Uses the compiled Rust `ctx-core` binary when present, with a mathematically identical JS fallback.
+ */
 export async function distillQuery(rootDir, prompt, budget = 250) {
-  const signatures = scanRepository(rootDir);
+  const resolvedRoot = path.resolve(rootDir);
+  const rustBin = findRustCoreBinary();
+
+  if (rustBin) {
+    try {
+      const { stdout } = await execFileAsync(
+        rustBin,
+        ["distill", "--root", resolvedRoot, "--prompt", prompt, "--budget", String(budget), "--json"],
+        { maxBuffer: 10 * 1024 * 1024, timeout: 25000 }
+      );
+      const parsed = JSON.parse(stdout);
+      const hw = getHardwareBudget(parsed.primary_files?.length || 10);
+      writeTrace(prompt, hw, parsed.engine || "Rust Core", parsed.intent || "General", parsed.entropy || 0, parsed.output || "");
+      return {
+        status: parsed.status === "needs_clarification" ? "needs_clarification" : "ready",
+        entropy: parsed.entropy,
+        marginRatio: parsed.margin_ratio,
+        usedTokens: parsed.used_tokens,
+        engine: parsed.engine,
+        intent: parsed.intent,
+        primaryFiles: parsed.primary_files || [],
+        blastRadius: parsed.blast_radius || [],
+        hallucinationsBlocked: parsed.hallucinations_blocked || [],
+        output: parsed.output,
+      };
+    } catch {
+      // Fall through gracefully to pure JS engine if binary fails
+    }
+  }
+
+  // Pure JS Fallback (Scale-Invariant Top-K Entropy + Identifier-Aware BM25)
+  const signatures = scanRepository(resolvedRoot);
   const hw = getHardwareBudget(signatures.length);
 
   if (signatures.length === 0) {
     return {
       status: "needs_clarification",
-      entropy: 3.5,
+      entropy: 1.0,
       output: "No source files detected here. Which directory contains your project code? (e.g., `src/` or `app/`)",
     };
   }
 
   let graphEdges = [];
   try {
-    const { files } = await scanProject(rootDir, 3);
-    const metadata = await extractMetadata(rootDir, files);
-    const graph = await buildDependencyGraph(files, rootDir, metadata.pkgJson);
+    const { files } = await scanProject(resolvedRoot, 3);
+    const metadata = await extractMetadata(resolvedRoot, files);
+    const graph = await buildDependencyGraph(files, resolvedRoot, metadata.pkgJson);
     graphEdges = graph.edges || [];
   } catch {}
 
-  const embedder = await getLocalTransformer(hw);
-  const mode = embedder
-    ? `CPU Transformer (${hw.allocatedThreads} core) + KnowledgeGraph`
-    : `Lightweight Probabilistic Engine (${hw.allocatedThreads} core) + KnowledgeGraph`;
-
+  const words = tokenizeIdentifiers(prompt);
   let intentKey = "new_feature";
-  let rawScores = [];
+  if (words.some((w) => ["fix", "bug", "error", "crash", "debug", "broken", "emfile"].includes(w))) intentKey = "bug_fix";
+  else if (words.some((w) => ["refactor", "clean", "optimize", "speed", "memory"].includes(w))) intentKey = "refactor_perf";
+  else if (words.some((w) => ["auth", "security", "token", "env", "secret", "key"].includes(w))) intentKey = "security_config";
 
-  if (embedder) {
-    const promptOut = await embedder(prompt, { pooling: "mean", normalize: true });
-    const promptVec = Array.from(promptOut.data);
-
-    let bestSim = -1;
-    for (const [key, cfg] of Object.entries(ENGINEERING_INTENTS)) {
-      const iOut = await embedder(cfg.desc, { pooling: "mean", normalize: true });
-      const sim = cosineSimilarity(promptVec, Array.from(iOut.data));
-      if (sim > bestSim) {
-        bestSim = sim;
-        intentKey = key;
-      }
+  const rawScores = signatures.map((sig) => {
+    const pathTokens = new Set(tokenizeIdentifiers(`${sig.path} ${sig.workspace} ${sig.role}`));
+    const symTokens = new Set(tokenizeIdentifiers(`${sig.exports.join(" ")} ${sig.imports.join(" ")}`));
+    let score = 0;
+    for (const w of words) {
+      if (pathTokens.has(w)) score += 3.0;
+      else if (symTokens.has(w)) score += 2.0;
+      else if (`${sig.path} ${sig.exports.join(" ")}`.toLowerCase().includes(w)) score += 1.0;
     }
+    return score;
+  });
 
-    for (const sig of signatures) {
-      const sigText = `${sig.path} role:${sig.role} workspace:${sig.workspace} imports:${sig.imports.join(" ")} exports:${sig.exports.join(" ")}`;
-      const sOut = await embedder(sigText, { pooling: "mean", normalize: true });
-      rawScores.push({ sig, score: Math.max(0.01, cosineSimilarity(promptVec, Array.from(sOut.data))) });
-    }
-  } else {
-    const words = prompt.toLowerCase().split(/\W+/).filter((w) => w.length > 2);
-    if (words.some((w) => ["fix", "bug", "error", "crash", "debug", "broken"].includes(w))) intentKey = "bug_fix";
-    else if (words.some((w) => ["refactor", "clean", "optimize", "speed", "memory"].includes(w))) intentKey = "refactor_perf";
-    else if (words.some((w) => ["auth", "security", "token", "env", "secret", "key"].includes(w))) intentKey = "security_config";
-
-    rawScores = signatures.map((sig) => {
-      const haystack = `${sig.path} ${sig.workspace} ${sig.role} ${sig.imports.join(" ")} ${sig.exports.join(" ")}`.toLowerCase();
-      const hits = words.filter((w) => haystack.includes(w)).length;
-      return { sig, score: 0.1 + hits * 0.45 };
-    });
-  }
-
-  // Knowledge Graph dependency propagation
-  const scoreMap = new Map(rawScores.map((r) => [r.sig.path, r]));
+  const pathToIdx = new Map(signatures.map((s, i) => [s.path, i]));
+  const propagated = [...rawScores];
   for (const edge of graphEdges) {
-    const src = edge.source || edge.from;
-    const tgt = edge.target || edge.to;
-    if (src && tgt && scoreMap.has(src) && scoreMap.has(tgt)) {
-      scoreMap.get(tgt).score += scoreMap.get(src).score * 0.2;
+    const src = pathToIdx.get(edge.source || edge.from);
+    const tgt = pathToIdx.get(edge.target || edge.to);
+    if (src !== undefined && tgt !== undefined) {
+      propagated[tgt] += rawScores[src] * 0.22;
+      propagated[src] += rawScores[tgt] * 0.14;
     }
   }
 
-  const probs = softmax(rawScores.map((r) => r.score), 0.35);
-  const initialH = computeShannonEntropy(probs);
-
-  const ranked = rawScores
-    .map((r, idx) => ({
-      sig: r.sig,
-      prob: probs[idx],
-      deltaH: probs[idx] * initialH * 1.6,
-      ratio: (probs[idx] * initialH * 1.6) / r.sig.tokensEstimate,
-    }))
-    .sort((a, b) => b.ratio - a.ratio);
-
-  const workspaces = [...new Set(signatures.map((s) => s.workspace))].filter((w) => w !== "root");
-  const multiWorkspaceAmbiguity =
-    workspaces.length > 1 &&
-    !workspaces.some((w) => prompt.toLowerCase().includes(w.split("/").pop().toLowerCase()));
-  const isVaguePrompt = prompt.trim().split(/\s+/).length <= 3 && ranked[0]?.prob < 0.22;
-
-  let entropy = initialH;
-  const picked = [];
-  const traceSteps = [];
-  let usedTokens = 0;
-
-  for (const item of ranked) {
-    if (usedTokens + item.sig.tokensEstimate > budget || entropy < 1.5) break;
-    if (item.prob < 0.05 && picked.length > 0) break;
-    picked.push(item.sig);
-    usedTokens += item.sig.tokensEstimate;
-    entropy = Math.max(0.35, entropy - item.deltaH);
-    traceSteps.push(
-      `[Iter ${picked.length}] Picked: ${item.sig.path} (p=${(item.prob * 100).toFixed(1)}%) | -${item.deltaH.toFixed(2)} bits | +${item.sig.tokensEstimate} tok -> H = ${entropy.toFixed(3)}`
-    );
-  }
-
+  const { initialH, finalH, margin, isAmbiguous, ranked } = computeTopKEntropy(propagated, 8);
   const intentMeta = ENGINEERING_INTENTS[intentKey];
 
-  // Ask-With-Examples Gate when ambiguous
-  if (entropy >= 1.5 || isVaguePrompt || multiWorkspaceAmbiguity) {
-    const sampleFiles = ranked.slice(0, 3).map((r) => r.sig.path);
-    const questions = [];
-
-    if (multiWorkspaceAmbiguity) {
-      questions.push(
-        `1. **Target Workspace:** Which package should I modify? (e.g., \`${workspaces.join("` or `")}\`)`
-      );
-    }
-    questions.push(
-      `${questions.length + 1}. **Implementation Pattern:** Should I extend an existing module? (e.g., *"Follow \`${sampleFiles[0] || "src/index.js"}\`"* or *"Create a standalone module"*)`
-    );
-    questions.push(
-      `${questions.length + 1}. **Side Effects & Persistence:** Should this persist state/files or stay stateless? (e.g., *"Save to disk/DB"* vs *"Return computed output only"*)`
-    );
-
+  if (isAmbiguous) {
+    const sampleFiles = ranked.slice(0, 3).map((r) => signatures[r.idx].path);
     const output = [
       `CLARIFICATION NEEDED (Before Writing Code):`,
-      `I detected **${intentMeta.label}**, but the scope has multiple valid interpretations. Please clarify:\n`,
-      ...questions,
+      `I detected **${intentMeta.label}** (H_norm = ${initialH.toFixed(2)}, Margin = ${margin.toFixed(2)}x). Please clarify:\n`,
+      `1. **Target Module:** Which file should I focus on? (e.g., \`${sampleFiles.join("`, `")}\`)`,
+      `2. **Implementation Pattern:** Should I extend \`${sampleFiles[0] || "src/index.js"}\` or create a standalone module?`,
     ].join("\n");
-
-    writeTrace(prompt, hw, mode, intentMeta.label, initialH, traceSteps, output);
-    return { status: "needs_clarification", entropy, intent: intentMeta.label, output };
+    writeTrace(prompt, hw, "JS Fallback BM25+AST", intentMeta.label, initialH, output);
+    return { status: "needs_clarification", entropy: Number(initialH.toFixed(2)), intent: intentMeta.label, output };
   }
 
-  // Senior Engineer Blueprint Output
+  let usedTokens = 0;
+  const picked = [];
+  for (const r of ranked) {
+    const sig = signatures[r.idx];
+    if (usedTokens + sig.tokensEstimate > budget && picked.length > 0) break;
+    picked.push(sig);
+    usedTokens += sig.tokensEstimate;
+  }
+
   const pickedPaths = new Set(picked.map((p) => p.path));
   const blastRadius = graphEdges
     .filter((e) => pickedPaths.has(e.target || e.to))
@@ -257,22 +252,28 @@ export async function distillQuery(rootDir, prompt, budget = 250) {
     .slice(0, 4);
 
   const refs = picked.map(
-    (p) =>
-      `  • ${p.path} [${p.language}/${p.role}] — exports: [${p.exports.slice(0, 4).join(", ") || "default"}], imports: [${p.imports.slice(0, 4).join(", ")}]`
+    (p) => `  • ${p.path} [${p.language}/${p.role}] — exports: [${p.exports.slice(0, 4).join(", ") || "default"}], imports: [${p.imports.slice(0, 4).join(", ")}]`
   );
 
   const output = [
-    `### Senior Engineer Context Plan (${usedTokens} tokens | CPU: ${hw.allocatedThreads} core)`,
+    `### Senior Engineer Context Plan (${usedTokens} / ${budget} tokens | JS Fallback + AST)`,
     `- **Task:** ${prompt}`,
     `- **Engineering Mode:** ${intentMeta.label}`,
     `- **Primary Files to Reference:**`,
     ...refs,
-    ...(blastRadius.length > 0
-      ? [`- **Blast Radius (Check for breaking changes):** ${blastRadius.join(", ")}`]
-      : []),
+    ...(blastRadius.length > 0 ? [`- **Blast Radius (Check for breaking changes):** ${blastRadius.join(", ")}`] : []),
     `- **Architecture Guardrail:** ${intentMeta.advice}`,
   ].join("\n");
 
-  writeTrace(prompt, hw, mode, intentMeta.label, initialH, traceSteps, output);
-  return { status: "ready", entropy, intent: intentMeta.label, output };
+  writeTrace(prompt, hw, "JS Fallback BM25+AST", intentMeta.label, initialH, output);
+  return {
+    status: "ready",
+    entropy: Number(finalH.toFixed(2)),
+    marginRatio: Number(margin.toFixed(2)),
+    usedTokens,
+    intent: intentMeta.label,
+    primaryFiles: picked.map((p) => p.path),
+    blastRadius,
+    output,
+  };
 }
