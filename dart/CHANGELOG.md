@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.9
+- Release v1.3.9
+
+# Changelog
+
 ## 1.3.8
 - Release v1.3.8
 
